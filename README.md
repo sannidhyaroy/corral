@@ -329,7 +329,7 @@ If you spot any bugs or vulnerabilities, please [create an issue](https://github
 
 ## Credits
 
-Corral serves your models through [llama.cpp](https://github.com/ggml-org/llama.cpp), and while Corral is off, its page shows llama.cpp's icon, so the tab looks the same either way. llama.cpp and its icon are licensed under the MIT License.
+Corral serves your models through [llama.cpp](https://github.com/ggml-org/llama.cpp) and its web UI, which are licensed under the MIT License.
 
 ---
 

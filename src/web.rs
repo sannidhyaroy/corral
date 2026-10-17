@@ -54,8 +54,69 @@ const TEST_HTTP: &str = "127.0.0.1:18480";
 const TEST_HTTPS: &str = "127.0.0.1:18443";
 const TEST_GATE: &str = "127.0.0.1:18937";
 const OFF_PAGE: &str = include_str!("../assets/off.html");
-/// llama.cpp's own icon, served while Corral is off so the tab looks the same either way.
-const FAVICON: &str = include_str!("../assets/favicon.svg");
+/// Corral's favicons: the llama cut out of a circle, and a grey version without its gold eye while Corral is off, so
+/// the tab shows whether the pen has a llama in it. The SVG switches between light and dark themes by itself; the
+/// web UI asks for a dark ICO, which gets its own file.
+const FAVICONS: &[(&str, &str, &[u8], &[u8])] = &[
+    (
+        "/favicon.svg",
+        "image/svg+xml",
+        include_bytes!("../assets/brand/favicon.svg"),
+        include_bytes!("../assets/brand/favicon-off.svg"),
+    ),
+    (
+        "/favicon-dark.svg",
+        "image/svg+xml",
+        include_bytes!("../assets/brand/favicon.svg"),
+        include_bytes!("../assets/brand/favicon-off.svg"),
+    ),
+    (
+        "/favicon.ico",
+        "image/x-icon",
+        include_bytes!("../assets/brand/favicon.ico"),
+        include_bytes!("../assets/brand/favicon-off.ico"),
+    ),
+    (
+        "/favicon-dark.ico",
+        "image/x-icon",
+        include_bytes!("../assets/brand/favicon-dark.ico"),
+        include_bytes!("../assets/brand/favicon-off.ico"),
+    ),
+    (
+        "/favicon.png",
+        "image/png",
+        include_bytes!("../assets/brand/favicon.png"),
+        include_bytes!("../assets/brand/favicon-off.png"),
+    ),
+];
+/// Corral's icons for an installed app and home screens: the full llama on its tile, whether Corral is on or off.
+const APP_ICONS: &[(&str, &str, &[u8])] = &[
+    (
+        "/apple-touch-icon.png",
+        "image/png",
+        include_bytes!("../assets/brand/apple-touch-icon.png"),
+    ),
+    (
+        "/apple-touch-icon-180x180.png",
+        "image/png",
+        include_bytes!("../assets/brand/apple-touch-icon.png"),
+    ),
+    (
+        "/corral/icon-192.png",
+        "image/png",
+        include_bytes!("../assets/brand/icon-192.png"),
+    ),
+    (
+        "/corral/icon-512.png",
+        "image/png",
+        include_bytes!("../assets/brand/icon-512.png"),
+    ),
+    (
+        "/corral/icon-maskable-512.png",
+        "image/png",
+        include_bytes!("../assets/brand/icon-maskable-512.png"),
+    ),
+];
 /// Served at /sw.js in place of the web app's service worker: removes an installed one.
 const NO_WORKER: &str = include_str!("../assets/no-worker.js");
 const OFF_ERROR: &str = r#"{"error":{"code":503,"type":"unavailable_error","message":"Corral is off. Run `corral on`, or open the gate on Corral's page."}}"#;
@@ -360,6 +421,46 @@ async fn redirect(req: Request<Incoming>) -> Result<Response<Body>, hyper::Error
         .expect("valid redirect"))
 }
 
+/// The files Corral serves itself at fixed paths: its icons and the service-worker replacement. Only a favicon asks
+/// whether Corral is armed.
+async fn own_file(path: &str) -> Option<Response<Body>> {
+    let is_favicon = FAVICONS.iter().any(|(icon, ..)| *icon == path);
+    fixed_file(path, !is_favicon || armed().await)
+}
+
+/// `own_file` without the systemd check: `on` picks the favicon for an armed Corral.
+fn fixed_file(path: &str, on: bool) -> Option<Response<Body>> {
+    if path == "/sw.js" {
+        return Some(own(StatusCode::OK, "text/javascript", NO_WORKER));
+    }
+    if let Some((_, content_type, on_bytes, off_bytes)) = FAVICONS.iter().find(|(icon, ..)| *icon == path) {
+        return Some(own(
+            StatusCode::OK,
+            content_type,
+            if on { *on_bytes } else { *off_bytes },
+        ));
+    }
+    let (_, content_type, bytes) = APP_ICONS.iter().find(|(icon, ..)| *icon == path)?;
+    Some(own(StatusCode::OK, content_type, *bytes))
+}
+
+/// The web app's manifest with Corral's icons in place of llama.cpp's, so an installed app shows Corral's.
+/// Anything that isn't a JSON object passes through unchanged.
+fn corral_manifest(text: &str) -> String {
+    let Ok(serde_json::Value::Object(mut manifest)) = serde_json::from_str(text) else {
+        return text.to_string();
+    };
+    manifest.insert(
+        "icons".into(),
+        serde_json::json!([
+            {"src": "/corral/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+            {"src": "/corral/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+            {"src": "/corral/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+        ]),
+    );
+    serde_json::Value::Object(manifest).to_string()
+}
+
 /// What a closed gate answers: the off page for browsers, an error apps understand for everything else.
 fn off(req: &Request<Incoming>) -> Response<Body> {
     let wants_page = req
@@ -367,11 +468,10 @@ fn off(req: &Request<Incoming>) -> Response<Body> {
         .get(ACCEPT)
         .and_then(|accept| accept.to_str().ok())
         .is_some_and(|accept| accept.contains("text/html"));
-    match req.uri().path() {
-        // Served as a success so browsers use it
-        "/favicon.svg" => own(StatusCode::OK, "image/svg+xml", FAVICON),
-        _ if wants_page => own(StatusCode::SERVICE_UNAVAILABLE, "text/html; charset=utf-8", OFF_PAGE),
-        _ => own(StatusCode::SERVICE_UNAVAILABLE, "application/json", OFF_ERROR),
+    if wants_page {
+        own(StatusCode::SERVICE_UNAVAILABLE, "text/html; charset=utf-8", OFF_PAGE)
+    } else {
+        own(StatusCode::SERVICE_UNAVAILABLE, "application/json", OFF_ERROR)
     }
 }
 
@@ -481,10 +581,12 @@ async fn translate_thinking(req: Request<Incoming>) -> Result<Request<Body>, hyp
 /// The gate and the HTTPS door: Corral's own endpoints, then the router, started on demand.
 async fn forward(mut req: Request<Incoming>, peer: IpAddr) -> Result<Response<Body>, hyper::Error> {
     let busy = Busy::start();
-    // Corral's own endpoints and the worker replacement answer whether Corral is on or off (a browser checking its
-    // worker while Corral is off still drops it)
+    // Corral's own files and endpoints answer whether Corral is on or off (a browser checking its worker while Corral
+    // is off still drops it, and the icons stay Corral's)
+    if let Some(response) = own_file(req.uri().path()).await {
+        return Ok(response);
+    }
     match (req.method().as_str(), req.uri().path()) {
-        (_, "/sw.js") => return Ok(own(StatusCode::OK, "text/javascript", NO_WORKER)),
         ("GET", "/corral/status") => return Ok(own(StatusCode::OK, "application/json", panel::status())),
         ("POST", "/corral/arm") => {
             let header = |name: &str| req.headers().get(name).and_then(|value| value.to_str().ok());
@@ -580,7 +682,7 @@ async fn forward(mut req: Request<Incoming>, peer: IpAddr) -> Result<Response<Bo
     let renamed = if is_page {
         text.replacen("</head>", &format!("{HEAD_FIX}</head>"), 1)
     } else {
-        text.replace("\"llama-ui\"", "\"Corral\"")
+        corral_manifest(&text.replace("\"llama-ui\"", "\"Corral\""))
     };
     // Served plain now; drop the validators so the browser doesn't mix in an unrenamed cached copy
     parts.headers.remove(CONTENT_ENCODING);
@@ -590,4 +692,54 @@ async fn forward(mut req: Request<Incoming>, peer: IpAddr) -> Result<Response<Bo
         .headers
         .insert(CACHE_CONTROL, "no-cache".parse().expect("valid header"));
     Ok(Response::from_parts(parts, full(renamed)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_manifest_gets_corrals_icons() {
+        let manifest = corral_manifest(r#"{"name":"Corral","icons":[{"src":"pwa-192x192.png"}]}"#);
+        let manifest: serde_json::Value = serde_json::from_str(&manifest).expect("still JSON");
+        assert_eq!(manifest["name"], "Corral");
+        let sources: Vec<&str> = manifest["icons"]
+            .as_array()
+            .expect("an icon list")
+            .iter()
+            .filter_map(|icon| icon["src"].as_str())
+            .collect();
+        assert!(
+            sources.iter().all(|src| src.starts_with("/corral/icon-")),
+            "{sources:?}"
+        );
+        // Every icon the manifest names is one Corral serves
+        assert!(
+            sources.iter().all(|src| fixed_file(src, false).is_some()),
+            "{sources:?}"
+        );
+    }
+
+    #[test]
+    fn a_manifest_that_isnt_json_passes_through() {
+        assert_eq!(corral_manifest("not json"), "not json");
+    }
+
+    #[test]
+    fn the_web_uis_icon_paths_are_corrals() {
+        for path in [
+            "/favicon.svg",
+            "/favicon-dark.svg",
+            "/favicon.ico",
+            "/favicon-dark.ico",
+            "/favicon.png",
+            "/apple-touch-icon-180x180.png",
+        ] {
+            for on in [true, false] {
+                let response = fixed_file(path, on).unwrap_or_else(|| panic!("{path} isn't served"));
+                assert_eq!(response.status(), StatusCode::OK, "{path}");
+            }
+        }
+        assert!(fixed_file("/index.html", true).is_none());
+    }
 }
