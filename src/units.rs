@@ -66,10 +66,23 @@ pub fn user_units(context: &Context) -> Vec<Unit> {
     let config = context.config;
     let router = config.router_port();
     // Active while Corral is armed; `corral web` starts the router on the first request and stops it after idle
-    let mut units = vec![unit(
-        "corral.target",
-        "[Unit]\nDescription=Corral: armed (the router starts on the first request and stops after idle)\n".to_owned(),
-    )];
+    let mut units = vec![
+        unit(
+            "corral.target",
+            "[Unit]\nDescription=Corral: armed (the router starts on the first request and stops after idle)\n\
+             Wants=corral-awake.service\n"
+                .to_owned(),
+        ),
+        // Lives as long as Corral is armed (not the router, which stops when idle); exits at once unless stay_awake
+        unit(
+            "corral-awake.service",
+            format!(
+                "[Unit]\nDescription=Corral: stay awake while armed (stay_awake)\nPartOf=corral.target\n\n\
+                 [Service]\nExecStart={} awake\n",
+                quote(&context.corral)
+            ),
+        ),
+    ];
     if config.name().is_none() {
         units.extend(web_units(context));
     }
@@ -263,6 +276,15 @@ mod tests {
         ));
         assert!(router.contains("ExecStartPost=/home/me/.local/bin/corral ready 18080\n"));
         assert!(find(&units, "corral-guard.service").contains("ExecStart=/home/me/.local/bin/corral guard\n"));
+    }
+
+    #[test]
+    fn staying_awake_lives_as_long_as_corral_is_armed() {
+        let units = user_units(&context(&Config::parse(""), &[]));
+        assert!(find(&units, "corral.target").contains("Wants=corral-awake.service\n"));
+        let awake = find(&units, "corral-awake.service");
+        assert!(awake.contains("PartOf=corral.target\n"));
+        assert!(awake.contains("ExecStart=/home/me/.local/bin/corral awake\n"));
     }
 
     #[test]

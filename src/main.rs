@@ -96,6 +96,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("guard") => return corral::guard::run(),
+        Some("awake") => return corral::awake::run(),
         Some("web") => return corral::web::run(),
         Some("ready") => return ready(&args[2..]),
         _ => {}

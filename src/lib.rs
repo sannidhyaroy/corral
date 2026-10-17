@@ -1,3 +1,4 @@
+pub mod awake;
 pub mod config;
 pub mod gguf;
 pub mod guard;
