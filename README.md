@@ -70,6 +70,11 @@
 - [x] Frees cached model files when models switch, so the next one loads cleanly
 - [x] Unloads the router's model when a helper that needs the whole GPU starts
 
+### Staying awake
+- [x] Optional: while Corral is on, closing the lid or leaving the desktop idle doesn't suspend the machine, so your other devices keep their models
+- [x] On battery, the machine may sleep again after a grace period, or at once when the battery runs low; the model stays in memory while it sleeps
+- [ ] A heat safeguard for closed-lid use, saving open chats before it rests the model
+
 ### Command line
 - [x] `corral status`: a llama whose face tells you Corral's state, bars for GPU memory and RAM, temperatures and power; plain text in pipes, `--json` for scripts, `--watch` to keep it live on screen
 - [x] Shell completions for bash, zsh, fish, elvish and PowerShell
@@ -196,6 +201,9 @@ The settings in `corral.conf`, one `key = value` per line:
 | `router_options` | | Extra llama-server options for the router (`llama-server --help` lists them all) |
 | `exclusive` | | Presets that need the whole GPU; helpers step aside while one loads |
 | `gpu_warn`, `gpu_unload` | 90%, 95% | The guard's GPU memory limits in GiB |
+| `stay_awake` | `no` | `yes` keeps the machine awake while Corral is on: closing the lid or sitting idle doesn't suspend it (see [Can I close the lid?](#can-i-close-the-lid)) |
+| `battery_grace` | `5` | On battery, minutes the machine stays awake before it may sleep |
+| `battery_floor` | `20` | On battery, the level in percent at or below which it may sleep at once |
 | `name` | | Your own HTTPS name for the web UI |
 | `name_address` | `127.0.97.105` | The local address that name points to |
 | `name_listen` | `local` | Who reaches that name: `local` (only this machine), `armed` (other devices too, while Corral is on) or `all` (always) |
@@ -287,6 +295,14 @@ You can, and Corral does exactly that underneath. Corral adds what a single serv
 ### Why is it off after every reboot?
 
 Because a machine that isn't serving models shouldn't hold their memory. `corral on` takes a moment, and nothing loads until something asks.
+
+### Can I close the lid?
+
+Yes, with `stay_awake = yes`. While Corral is on, it asks the system not to suspend when the lid closes or the desktop sits idle, so your phone or another computer can keep using the models. `corral off` hands the decision back, and so does a crash. Suspending from the desktop's menu is blocked too while Corral is on; turn Corral off first.
+
+On battery you get a notification, and after `battery_grace` minutes, or at once at `battery_floor` percent or less, the machine follows its usual rules again and sleeps if the lid is closed. The model stays in memory while it sleeps, and plugging in keeps it awake again. Most machines don't wake by themselves when power comes back, though: open the lid or press a key.
+
+Keep a closed laptop on a hard surface, not in a bag, so its vents can breathe.
 
 ### Where are my backups?
 
