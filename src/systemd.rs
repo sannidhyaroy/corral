@@ -5,6 +5,7 @@ use std::process::Command;
 pub const TARGET: &str = "corral.target";
 pub const ROUTER: &str = "corral-router.service";
 pub const GUARD: &str = "corral-guard.service";
+pub const AWAKE: &str = "corral-awake.service";
 
 /// Starts units and waits until systemd has done so. On failure, systemd's own message.
 pub fn start(units: &[impl AsRef<str>]) -> Result<(), String> {
@@ -14,6 +15,11 @@ pub fn start(units: &[impl AsRef<str>]) -> Result<(), String> {
 /// Stops units and waits until their processes are gone. On failure, systemd's own message.
 pub fn stop(units: &[impl AsRef<str>]) -> Result<(), String> {
     systemctl("stop", units)
+}
+
+/// Restarts units (starting them if they're stopped) and waits until systemd has done so.
+pub fn restart(units: &[impl AsRef<str>]) -> Result<(), String> {
+    systemctl("restart", units)
 }
 
 /// Every Corral unit installed in the user's systemd instance.

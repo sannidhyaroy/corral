@@ -8,18 +8,105 @@
 //!
 //! The inhibitor is a `systemd-inhibit` child process. Stopping Corral, or this process ending for any reason, stops
 //! the unit, and systemd ends the child with it, so the inhibitor never outlives Corral.
+//!
+//! `corral on --awake` or `--no-awake` overrides `stay_awake` for one arming; the choice and what the watcher is
+//! doing live in `$XDG_RUNTIME_DIR/corral/`, so `corral status` can show it and nothing survives a reboot.
 
+use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 use crate::notify;
 
 const CHECK_EVERY: Duration = Duration::from_secs(10);
 const POWER_SUPPLIES: &str = "/sys/class/power_supply";
+/// This arming's choice, from `corral on --awake` (`yes`) or `--no-awake` (`no`).
+const CHOICE_FILE: &str = "awake-choice";
+/// What the watcher is doing, for `corral status`.
+const STATE_FILE: &str = "awake-state";
+
+/// What the watcher is doing, as `corral status` shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    /// Holding the inhibitor.
+    Awake,
+    /// On battery, holding until this time (seconds since the Unix epoch).
+    OnBattery { until: u64 },
+    /// Not holding it: on battery past the grace period or at the floor.
+    MaySleep,
+}
+
+/// Corral's folder in the user's runtime directory (in memory, cleared at logout and reboot).
+fn runtime_dir() -> Option<PathBuf> {
+    env::var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join("corral"))
+}
+
+/// Sets this arming's choice: `Some(true)` stays awake, `Some(false)` doesn't, `None` follows `stay_awake`.
+pub fn set_choice(choice: Option<bool>) {
+    let Some(dir) = runtime_dir() else { return };
+    let path = dir.join(CHOICE_FILE);
+    match choice {
+        Some(awake) => {
+            let _ = fs::create_dir_all(&dir).and_then(|()| fs::write(path, if awake { "yes\n" } else { "no\n" }));
+        }
+        None => {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Whether Corral should keep the machine awake while armed: this arming's choice, or else `stay_awake`.
+pub fn wanted(config: &Config) -> bool {
+    let choice = runtime_dir().and_then(|dir| fs::read_to_string(dir.join(CHOICE_FILE)).ok());
+    match choice.as_deref().map(str::trim) {
+        Some("yes") => true,
+        Some("no") => false,
+        _ => config.stay_awake(),
+    }
+}
+
+fn write_state(shown: Shown) {
+    let Some(dir) = runtime_dir() else { return };
+    let text = match shown {
+        Shown::Awake => "awake\n".to_owned(),
+        Shown::OnBattery { until } => format!("battery {until}\n"),
+        Shown::MaySleep => "sleep\n".to_owned(),
+    };
+    let _ = fs::create_dir_all(&dir).and_then(|()| fs::write(dir.join(STATE_FILE), text));
+}
+
+/// Forgets what the watcher was doing, so a stopped watcher never shows as holding.
+pub fn clear_state() {
+    if let Some(dir) = runtime_dir() {
+        let _ = fs::remove_file(dir.join(STATE_FILE));
+    }
+}
+
+/// What the watcher last said it was doing; none if it isn't keeping the machine awake at all.
+pub fn read_state() -> Option<Shown> {
+    let text = fs::read_to_string(runtime_dir()?.join(STATE_FILE)).ok()?;
+    parse_state(&text)
+}
+
+fn parse_state(text: &str) -> Option<Shown> {
+    let mut words = text.split_whitespace();
+    match (words.next()?, words.next()) {
+        ("awake", None) => Some(Shown::Awake),
+        ("battery", Some(until)) => until.parse().ok().map(|until| Shown::OnBattery { until }),
+        ("sleep", None) => Some(Shown::MaySleep),
+        _ => None,
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
 
 /// What the machine runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,8 +206,9 @@ fn minutes(duration: Duration) -> String {
 }
 
 pub fn run() -> ExitCode {
-    if !Config::load().stay_awake() {
-        println!("stay_awake is off: the machine follows its normal sleep rules");
+    clear_state();
+    if !wanted(&Config::load()) {
+        println!("not keeping the machine awake this time: it follows its normal sleep rules");
         return ExitCode::SUCCESS;
     }
     let mut inhibitor: Option<Child> = None;
@@ -151,6 +239,13 @@ pub fn run() -> ExitCode {
         }
 
         if last != Some(decision) {
+            write_state(match decision {
+                Decision::Hold => Shown::Awake,
+                Decision::HoldOnBattery => Shown::OnBattery {
+                    until: unix_now() + config.battery_grace().saturating_sub(on_battery_for).as_secs(),
+                },
+                Decision::Release => Shown::MaySleep,
+            });
             let level = power.battery.map_or_else(String::new, |level| format!(" ({level}%)"));
             match (last, decision) {
                 (None, Decision::Hold) => println!("staying awake while Corral is on"),
@@ -223,6 +318,18 @@ mod tests {
             decide(power(false, Some(21)), Duration::ZERO, GRACE, FLOOR),
             Decision::HoldOnBattery
         );
+    }
+
+    #[test]
+    fn the_state_file_round_trips() {
+        assert_eq!(parse_state("awake\n"), Some(Shown::Awake));
+        assert_eq!(
+            parse_state("battery 1800000000\n"),
+            Some(Shown::OnBattery { until: 1_800_000_000 })
+        );
+        assert_eq!(parse_state("sleep"), Some(Shown::MaySleep));
+        assert_eq!(parse_state("battery soon"), None);
+        assert_eq!(parse_state(""), None);
     }
 
     #[test]

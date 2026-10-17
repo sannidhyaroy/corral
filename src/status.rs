@@ -4,6 +4,7 @@ use std::fmt::Write;
 
 use serde_json::{Value, json};
 
+use crate::awake;
 use crate::config::{Config, GpuLimits};
 use crate::helpers::{self, Kind};
 use crate::http;
@@ -101,6 +102,8 @@ pub struct Status {
     pub web: String,
     pub router: Router,
     pub guard_running: bool,
+    /// What the stay-awake watcher is doing; none unless it's keeping the machine awake while armed.
+    pub awake: Option<awake::Shown>,
     pub helpers: Vec<HelperStatus>,
     pub system: Snapshot,
     pub gpu_limits: Option<GpuLimits>,
@@ -108,8 +111,8 @@ pub struct Status {
 
 impl Status {
     pub fn gather(config: &Config) -> Self {
-        let units = [systemd::TARGET, systemd::ROUTER, systemd::GUARD];
-        let [armed, running, guard_running] = systemd::active(&units)[..] else {
+        let units = [systemd::TARGET, systemd::ROUTER, systemd::GUARD, systemd::AWAKE];
+        let [armed, running, guard_running, awake_running] = systemd::active(&units)[..] else {
             unreachable!("systemd::active returns one state per unit")
         };
         let router = if running {
@@ -128,6 +131,7 @@ impl Status {
             web: config.web_address(),
             router,
             guard_running,
+            awake: (armed && awake_running).then(awake::read_state).flatten(),
             helpers: gather_helpers(),
             system,
             gpu_limits,
@@ -170,6 +174,9 @@ impl Status {
                 _ => format!("{label} {DIM}· {}{RESET}", helper.address()),
             };
             let _ = writeln!(out, "  {:<7}{line}", helper.name);
+        }
+        if let Some(shown) = self.awake {
+            let _ = writeln!(out, "  {:<7}{}", "Awake", awake_label(shown));
         }
         out.push_str(&self.render_system_fancy());
         out
@@ -317,6 +324,11 @@ impl Status {
             "web": self.web,
             "router": {"state": router, "models": models},
             "guard": if self.guard_running { "running" } else { "stopped" },
+            "awake": self.awake.map(|shown| match shown {
+                awake::Shown::Awake => json!({"state": "awake"}),
+                awake::Shown::OnBattery { until } => json!({"state": "on_battery", "until": until}),
+                awake::Shown::MaySleep => json!({"state": "may_sleep"}),
+            }),
             "helpers": self.helpers.iter().map(|helper| json!({
                 "name": helper.name,
                 "address": format!("http://{}", helper.address()),
@@ -371,10 +383,28 @@ impl Status {
                 systemd::GUARD
             );
         }
+        if let Some(shown) = self.awake {
+            let _ = writeln!(out, "  {:<8} {}", "Awake", awake_label(shown));
+        }
 
         out.push('\n');
         out.push_str(&render_system(&self.system));
         out
+    }
+}
+
+/// The stay-awake line: what the watcher is doing, with the minutes left on battery.
+fn awake_label(shown: awake::Shown) -> String {
+    match shown {
+        awake::Shown::Awake => "keeping the machine awake (lid closed or idle)".to_owned(),
+        awake::Shown::OnBattery { until } => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            let minutes = until.saturating_sub(now).div_ceil(60).max(1);
+            format!("on battery: may sleep in {minutes} min unless power comes back")
+        }
+        awake::Shown::MaySleep => "on battery: the machine may sleep".to_owned(),
     }
 }
 
@@ -543,6 +573,7 @@ mod tests {
                 state: "loaded".to_owned(),
             }]),
             guard_running: true,
+            awake: None,
             helpers: Vec::new(),
             system: machine(),
             gpu_limits: None,
@@ -562,6 +593,36 @@ mod tests {
     }
 
     #[test]
+    fn staying_awake_shows_while_armed() {
+        let mut status = Status {
+            armed: true,
+            gate_port: 24937,
+            web: "http://ai.localhost:24937".to_owned(),
+            router: Router::Waiting,
+            guard_running: false,
+            awake: None,
+            helpers: Vec::new(),
+            system: Snapshot::default(),
+            gpu_limits: None,
+        };
+        assert!(!status.render_plain().contains("Awake"));
+        status.awake = Some(awake::Shown::Awake);
+        assert!(
+            status
+                .render_plain()
+                .contains("  Awake    keeping the machine awake (lid closed or idle)\n")
+        );
+        assert_eq!(status.to_json()["awake"]["state"], "awake");
+        status.awake = Some(awake::Shown::MaySleep);
+        assert!(
+            status
+                .render_plain()
+                .contains("  Awake    on battery: the machine may sleep\n")
+        );
+        assert!(awake_label(awake::Shown::OnBattery { until: 0 }).contains("may sleep in 1 min"));
+    }
+
+    #[test]
     fn guard_warning_only_while_the_router_runs() {
         let mut status = Status {
             armed: true,
@@ -569,6 +630,7 @@ mod tests {
             web: "http://ai.localhost:24937".to_owned(),
             router: Router::Waiting,
             guard_running: false,
+            awake: None,
             helpers: Vec::new(),
             system: Snapshot::default(),
             gpu_limits: None,
@@ -586,6 +648,7 @@ mod tests {
             web: "http://ai.localhost:24937".to_owned(),
             router: Router::Off,
             guard_running: false,
+            awake: None,
             helpers: Vec::new(),
             system: machine(),
             gpu_limits: Some(GpuLimits {
@@ -625,6 +688,7 @@ mod tests {
             web: "http://ai.localhost:24937".to_owned(),
             router: Router::Waiting,
             guard_running: false,
+            awake: None,
             helpers: Vec::new(),
             system: machine(),
             gpu_limits: Some(GpuLimits {
@@ -648,6 +712,7 @@ mod tests {
             web: "http://ai.localhost:24937".to_owned(),
             router: Router::Waiting,
             guard_running: false,
+            awake: None,
             helpers: vec![HelperStatus {
                 name: "sweep".to_owned(),
                 port: 8081,
