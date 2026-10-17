@@ -13,13 +13,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, sleep};
 use std::time::Duration;
 
 use crate::config::{Config, GpuLimits};
 use crate::helpers::{self, Helper};
+use crate::notify::send as notify;
 use crate::router::{self, Event};
 use crate::system;
 use crate::systemd;
@@ -314,32 +315,6 @@ fn done(success: bool) -> &'static str {
 #[allow(clippy::cast_precision_loss)] // memory sizes are far below f64's exact range
 fn gib(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / f64::from(1 << 30))
-}
-
-/// A desktop notification over the session bus; without a notification service, it's silently skipped.
-fn notify(title: &str, body: &str) {
-    let _ = Command::new("gdbus")
-        .args([
-            "call",
-            "--session",
-            "--dest",
-            "org.freedesktop.Notifications",
-            "--object-path",
-            "/org/freedesktop/Notifications",
-            "--method",
-            "org.freedesktop.Notifications.Notify",
-            "Corral",
-            "0",
-            "",
-            title,
-            body,
-            "[]",
-            "{}",
-            "10000",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
 }
 
 #[cfg(test)]
