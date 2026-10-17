@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 use std::{env, fs};
 
 /// Where Corral keeps its settings: `$XDG_CONFIG_HOME/corral`, or `~/.config/corral`.
@@ -242,6 +243,26 @@ impl Config {
         }
     }
 
+    /// Whether the machine stays awake while Corral is armed (`stay_awake`, default no): closing the lid or sitting
+    /// idle doesn't suspend it, so other devices can keep using the models.
+    pub fn stay_awake(&self) -> bool {
+        self.flag("stay_awake", false)
+    }
+
+    /// On battery, how long the machine stays awake before it may sleep (`battery_grace`, in minutes, default 5).
+    pub fn battery_grace(&self) -> Duration {
+        let minutes = self.number("battery_grace").filter(|m| *m >= 0.0).unwrap_or(5.0);
+        Duration::from_secs_f64(minutes * 60.0)
+    }
+
+    /// The battery level, in percent, at or below which the machine may sleep at once (`battery_floor`, default 20).
+    pub fn battery_floor(&self) -> u8 {
+        self.get("battery_floor")
+            .and_then(|value| value.parse().ok())
+            .filter(|&percent| percent <= 100)
+            .unwrap_or(20)
+    }
+
     fn port(&self, key: &str, default: u16) -> u16 {
         self.get(key)
             .and_then(|value| value.parse().ok())
@@ -345,5 +366,24 @@ empty =
         assert_eq!(Config::parse("name_listen = armed").name_listen(), NameListen::Armed);
         assert_eq!(Config::parse("name_listen = all").name_listen(), NameListen::All);
         assert_eq!(Config::parse("name_listen = everyone").name_listen(), NameListen::Local);
+    }
+
+    #[test]
+    fn staying_awake_is_off_unless_asked_for() {
+        assert!(!Config::parse("").stay_awake());
+        assert!(Config::parse("stay_awake = yes").stay_awake());
+    }
+
+    #[test]
+    fn battery_settings_default_unless_valid() {
+        let defaults = Config::parse("");
+        assert_eq!(defaults.battery_grace(), Duration::from_secs(300));
+        assert_eq!(defaults.battery_floor(), 20);
+        let set = Config::parse("battery_grace = 0.5\nbattery_floor = 35");
+        assert_eq!(set.battery_grace(), Duration::from_secs(30));
+        assert_eq!(set.battery_floor(), 35);
+        let invalid = Config::parse("battery_grace = -1\nbattery_floor = 150");
+        assert_eq!(invalid.battery_grace(), Duration::from_secs(300));
+        assert_eq!(invalid.battery_floor(), 20);
     }
 }
