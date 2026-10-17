@@ -159,6 +159,7 @@ Every request passes one gate, `corral web`, which decides who may do what befor
 |---|---|
 | `corral on` | Arm: open the gate. Servers start on their first request and stop after idle |
 | `corral on --with <helpers>`, `--without <helpers>` | Arm with or without some helpers this time (comma-separated) |
+| `corral on --awake`, `--no-awake` | Keep the machine awake this time (lid closed or idle), or let it sleep as usual, whatever `stay_awake` says |
 | `corral off` | Disarm: close the gate and stop everything, waiting until it has really stopped |
 | `corral status`, `corral st`, or just `corral` | Armed or not, what is loaded, helpers, GPU memory, RAM, temperatures and power |
 | `corral status --json` | The same, for scripts and status bars |
@@ -298,9 +299,11 @@ Because a machine that isn't serving models shouldn't hold their memory. `corral
 
 ### Can I close the lid?
 
-Yes, with `stay_awake = yes`. While Corral is on, it asks the system not to suspend when the lid closes or the desktop sits idle, so your phone or another computer can keep using the models. `corral off` hands the decision back, and so does a crash. Suspending from the desktop's menu is blocked too while Corral is on; turn Corral off first.
+Yes, with `stay_awake = yes`, or for one evening with `corral on --awake`. While Corral is on, it asks the system not to suspend when the lid closes or the desktop sits idle, so your phone or another computer can keep using the models. `corral off` hands the decision back, and so does a crash. Suspending from the desktop's menu is blocked too while Corral is on; turn Corral off first.
 
 On battery you get a notification, and after `battery_grace` minutes, or at once at `battery_floor` percent or less, the machine follows its usual rules again and sleeps if the lid is closed. The model stays in memory while it sleeps, and plugging in keeps it awake again. Most machines don't wake by themselves when power comes back, though: open the lid or press a key.
+
+`corral status` shows an **Awake** line whenever Corral is keeping the machine awake, with the minutes left on battery.
 
 Keep a closed laptop on a hard surface, not in a bag, so its vents can breathe.
 

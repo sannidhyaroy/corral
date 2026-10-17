@@ -28,6 +28,12 @@ enum Command {
         /// Leave these helpers out this time (comma-separated)
         #[arg(long, value_delimiter = ',', value_name = "HELPERS")]
         without: Vec<String>,
+        /// Keep the machine awake this time (lid closed or idle), whatever `stay_awake` says
+        #[arg(long, conflicts_with = "no_awake")]
+        awake: bool,
+        /// Let the machine sleep as usual this time, whatever `stay_awake` says
+        #[arg(long)]
+        no_awake: bool,
     },
     /// Disarm: close the gate and stop anything running
     Off,
@@ -113,7 +119,15 @@ fn main() -> ExitCode {
         json: false,
         watch: false,
     }) {
-        Command::On { with, without } => on(&Config::load(), &with, &without),
+        Command::On {
+            with,
+            without,
+            awake,
+            no_awake,
+        } => {
+            let choice = (awake || no_awake).then_some(awake);
+            on(&Config::load(), &with, &without, choice)
+        }
         Command::Off => off(),
         Command::Status { json, watch } => status(json, watch),
         Command::Logs => logs(),
@@ -180,7 +194,7 @@ fn install(dry_run: bool) -> ExitCode {
     }
 }
 
-fn on(config: &Config, with: &[String], without: &[String]) -> ExitCode {
+fn on(config: &Config, with: &[String], without: &[String], awake_choice: Option<bool>) -> ExitCode {
     let (helpers, problems) = helpers::load();
     for problem in &problems {
         eprintln!("corral: helpers.ini {problem}");
@@ -214,9 +228,17 @@ fn on(config: &Config, with: &[String], without: &[String]) -> ExitCode {
         .flat_map(Helper::units)
         .filter(is_installed)
         .collect();
+    // Arming states the whole setup: without --awake or --no-awake, `stay_awake` decides again
+    corral::awake::set_choice(awake_choice);
     if let Err(error) = systemd::start(&start) {
         eprintln!("corral: couldn't arm: {error}");
         return ExitCode::FAILURE;
+    }
+    // Restarted so the choice applies even when Corral was already armed
+    if is_installed(&systemd::AWAKE.to_owned())
+        && let Err(error) = systemd::restart(&[systemd::AWAKE])
+    {
+        eprintln!("corral: couldn't start staying awake: {error}");
     }
     if !stop.is_empty()
         && let Err(error) = systemd::stop(&stop)
@@ -228,6 +250,14 @@ fn on(config: &Config, with: &[String], without: &[String]) -> ExitCode {
     println!("Corral armed. Models start on their first request and stop after idle.");
     println!("  Web UI:  {}", config.web_address());
     println!("  API:     {gate}/v1");
+    let awake = match awake_choice {
+        _ if !is_installed(&systemd::AWAKE.to_owned()) => "can't keep the machine awake yet (run corral install)",
+        Some(true) => "keeps the machine awake this time, lid closed or idle",
+        Some(false) => "the machine sleeps as usual this time",
+        None if config.stay_awake() => "keeps the machine awake, lid closed or idle (stay_awake)",
+        None => "the machine sleeps as usual (corral on --awake keeps it awake)",
+    };
+    println!("  Awake:   {awake}");
     for helper in &helpers {
         let line = if armed.iter().any(|a| a.name == helper.name) {
             if is_installed(&helper.socket_unit()) {
@@ -264,6 +294,8 @@ fn off() -> ExitCode {
         eprintln!("corral: couldn't disarm: {error}");
         return ExitCode::FAILURE;
     }
+    corral::awake::set_choice(None);
+    corral::awake::clear_state();
     println!("Corral disarmed. Nothing is listening and nothing will start.");
     ExitCode::SUCCESS
 }
