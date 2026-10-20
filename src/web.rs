@@ -14,6 +14,7 @@
 
 mod access;
 mod panel;
+mod replies;
 mod session;
 
 use std::collections::HashMap;
@@ -160,6 +161,8 @@ static ORIGINS: OnceLock<Vec<String>> = OnceLock::new();
 static TRUSTED: OnceLock<Vec<AddressRange>> = OnceLock::new();
 /// Who reaches the custom name's ports 80 and 443 (`name_listen`).
 static NAME_LISTEN: OnceLock<NameListen> = OnceLock::new();
+/// Whether chat replies outlive the app's connection (`keep_replies`).
+static KEEP_REPLIES: OnceLock<bool> = OnceLock::new();
 /// The devices' API keys, reread when the key file changes.
 static KEYS: Mutex<Keys> = Mutex::new(Keys::empty());
 /// One router start at a time; requests arriving meanwhile wait for it.
@@ -227,6 +230,7 @@ pub fn run() -> ExitCode {
     let _ = ORIGINS.set(origins);
     let _ = TRUSTED.set(config.trusted());
     let _ = NAME_LISTEN.set(config.name_listen());
+    let _ = KEEP_REPLIES.set(config.keep_replies());
 
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(runtime) => runtime,
@@ -548,12 +552,12 @@ fn abilities_of(model: &str) -> Option<Abilities> {
 }
 
 /// Chat requests with the standard `reasoning_effort` are rewritten into what the requested model understands; every
-/// other request passes through untouched, streaming included.
-async fn translate_thinking(req: Request<Incoming>) -> Result<Request<Body>, hyper::Error> {
+/// other request passes through untouched, streaming included. For chat requests, also returns the body as sent on.
+async fn translate_thinking(req: Request<Incoming>) -> Result<(Request<Body>, Option<Bytes>), hyper::Error> {
     let is_chat =
         req.method() == hyper::Method::POST && matches!(req.uri().path(), "/v1/chat/completions" | "/chat/completions");
     if !is_chat {
-        return Ok(req.map(BodyExt::boxed));
+        return Ok((req.map(BodyExt::boxed), None));
     }
     let (mut parts, body) = req.into_parts();
     let bytes = body.collect().await?.to_bytes();
@@ -575,7 +579,34 @@ async fn translate_thinking(req: Request<Incoming>) -> Result<Request<Body>, hyp
     }
     let body = rewritten.map_or(bytes, Bytes::from);
     parts.headers.insert(CONTENT_LENGTH, body.len().into());
-    Ok(Request::from_parts(parts, full(body)))
+    Ok((Request::from_parts(parts, full(body.clone())), Some(body)))
+}
+
+/// Corral's own endpoints: the gauges for the off page, and opening the gate from it.
+async fn own_endpoint(req: &Request<Incoming>) -> Option<Response<Body>> {
+    match (req.method().as_str(), req.uri().path()) {
+        ("GET", "/corral/status") => Some(own(StatusCode::OK, "application/json", panel::status())),
+        ("POST", "/corral/arm") => {
+            let header = |name: &str| req.headers().get(name).and_then(|value| value.to_str().ok());
+            let origins = ORIGINS.get().map_or(&[][..], Vec::as_slice);
+            if !panel::arm_allowed(origins, header("origin"), header(panel::ARM_HEADER)) {
+                return Some(own(
+                    StatusCode::FORBIDDEN,
+                    "text/plain",
+                    "Only Corral's own page can open the gate.",
+                ));
+            }
+            let result = tokio::task::spawn_blocking(panel::arm)
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            *ARMED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            Some(match result {
+                Ok(()) => own(StatusCode::ACCEPTED, "text/plain", "Corral armed."),
+                Err(error) => own(StatusCode::INTERNAL_SERVER_ERROR, "text/plain", error),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// The gate and the HTTPS door: Corral's own endpoints, then the router, started on demand.
@@ -586,28 +617,8 @@ async fn forward(mut req: Request<Incoming>, peer: IpAddr) -> Result<Response<Bo
     if let Some(response) = own_file(req.uri().path()).await {
         return Ok(response);
     }
-    match (req.method().as_str(), req.uri().path()) {
-        ("GET", "/corral/status") => return Ok(own(StatusCode::OK, "application/json", panel::status())),
-        ("POST", "/corral/arm") => {
-            let header = |name: &str| req.headers().get(name).and_then(|value| value.to_str().ok());
-            let origins = ORIGINS.get().map_or(&[][..], Vec::as_slice);
-            if !panel::arm_allowed(origins, header("origin"), header(panel::ARM_HEADER)) {
-                return Ok(own(
-                    StatusCode::FORBIDDEN,
-                    "text/plain",
-                    "Only Corral's own page can open the gate.",
-                ));
-            }
-            let result = tokio::task::spawn_blocking(panel::arm)
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-            *ARMED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            return Ok(match result {
-                Ok(()) => own(StatusCode::ACCEPTED, "text/plain", "Corral armed."),
-                Err(error) => own(StatusCode::INTERNAL_SERVER_ERROR, "text/plain", error),
-            });
-        }
-        _ => {}
+    if let Some(response) = own_endpoint(&req).await {
+        return Ok(response);
     }
 
     // Decided before anything starts: a refused request never wakes the router
@@ -615,6 +626,8 @@ async fn forward(mut req: Request<Incoming>, peer: IpAddr) -> Result<Response<Bo
     if let Err(status) = access::decide(req.method().as_str(), req.uri().path(), requester) {
         return Ok(refused(status));
     }
+    // Who is asking, so a kept reply only goes back to the device that asked for it: its key, or else its address
+    let device = sent_key(&req).unwrap_or_else(|| peer.to_canonical().to_string());
     // Corral's keys stay at the gate; the router never sees them
     if sent_key(&req).is_some_and(|key| crate::keys::well_formed(&key)) {
         req.headers_mut().remove("authorization");
@@ -624,6 +637,22 @@ async fn forward(mut req: Request<Incoming>, peer: IpAddr) -> Result<Response<Bo
     if !armed().await {
         return Ok(off(&req));
     }
+    // The router expects a path, not a full URL
+    if let Some(path) = req.uri().path_and_query().cloned() {
+        *req.uri_mut() = path.as_str().parse().expect("a path is a valid URI");
+    }
+    let (req, chat_body) = translate_thinking(req).await?;
+    let kept = chat_body
+        .filter(|_| KEEP_REPLIES.get() == Some(&true))
+        .map(|body| replies::key(&device, req.uri().path(), &body));
+    if let Some(key) = kept {
+        // A retry of a reply the app lost gets it back without asking the model again
+        if let Some(replay) = replies::replay(key) {
+            return Ok(replay);
+        }
+        replies::cancel_abandoned(&device, key);
+    }
+
     let stream = match router_connection().await {
         Ok(stream) => stream,
         Err(error) => {
@@ -636,12 +665,14 @@ async fn forward(mut req: Request<Incoming>, peer: IpAddr) -> Result<Response<Bo
     ROUTER_USED.store(now(), Ordering::SeqCst);
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
     tokio::spawn(connection);
-    // The router expects a path, not a full URL
-    if let Some(path) = req.uri().path_and_query().cloned() {
-        *req.uri_mut() = path.as_str().parse().expect("a path is a valid URI");
-    }
-    let req = translate_thinking(req).await?;
     let response = sender.send_request(req).await?;
+    if let Some(key) = kept
+        && response.status().is_success()
+    {
+        return Ok(replies::relay(key, device, response, busy, || {
+            ROUTER_USED.store(now(), Ordering::SeqCst);
+        }));
+    }
 
     // Only the page and the manifest carry the app's name; everything else streams through untouched
     let content_type = response

@@ -249,6 +249,12 @@ impl Config {
         self.flag("stay_awake", false)
     }
 
+    /// Whether chat replies keep generating when the app goes away, kept for a retry (`keep_replies`, default no).
+    /// Off by default because an app's stop button looks the same as going away.
+    pub fn keep_replies(&self) -> bool {
+        self.flag("keep_replies", false)
+    }
+
     /// On battery, how long the machine stays awake before it may sleep (`battery_grace`, in minutes, default 5).
     pub fn battery_grace(&self) -> Duration {
         let minutes = self.number("battery_grace").filter(|m| *m >= 0.0).unwrap_or(5.0);
@@ -372,6 +378,12 @@ empty =
     fn staying_awake_is_off_unless_asked_for() {
         assert!(!Config::parse("").stay_awake());
         assert!(Config::parse("stay_awake = yes").stay_awake());
+    }
+
+    #[test]
+    fn keeping_replies_is_off_unless_asked_for() {
+        assert!(!Config::parse("").keep_replies());
+        assert!(Config::parse("keep_replies = yes").keep_replies());
     }
 
     #[test]
