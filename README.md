@@ -205,6 +205,7 @@ The settings in `corral.conf`, one `key = value` per line:
 | `stay_awake` | `no` | `yes` keeps the machine awake while Corral is on: closing the lid or sitting idle doesn't suspend it (see [Can I close the lid?](#can-i-close-the-lid)) |
 | `battery_grace` | `5` | On battery, minutes the machine stays awake before it may sleep |
 | `battery_floor` | `20` | On battery, the level in percent at or below which it may sleep at once |
+| `keep_replies` | `no` | `yes` lets a chat reply finish when the app goes away and hands it back on a retry (see [My phone's chat app loses the reply](#my-phones-chat-app-loses-the-reply-when-i-switch-apps)) |
 | `name` | | Your own HTTPS name for the web UI |
 | `name_address` | `127.0.97.105` | The local address that name points to |
 | `name_listen` | `local` | Who reaches that name: `local` (only this machine), `armed` (other devices too, while Corral is on) or `all` (always) |
@@ -306,6 +307,12 @@ On battery you get a notification, and after `battery_grace` minutes, or at once
 `corral status` shows an **Awake** line whenever Corral is keeping the machine awake, with the minutes left on battery.
 
 Keep a closed laptop on a hard surface, not in a bag, so its vents can breathe.
+
+### My phone's chat app loses the reply when I switch apps
+
+Phones cut an app's connection when it goes to the background, and llama.cpp stops writing a reply once nobody is reading it. With `keep_replies = yes`, the reply keeps being written anyway and Corral holds on to it for half an hour. Come back and send the same message again: tap **retry** or **regenerate**, or, in apps that only let you edit (Maid shows "Revise" and an empty answer), open your message and send it unchanged. The finished answer arrives at once; if it's still being written, you get everything so far and then the rest. It works with any app, with nothing to set up on the phone. Replies sent this way carry an `X-Corral-Replay: interrupted-reply` header.
+
+It's off by default for one reason: to Corral, an app's **stop** button looks exactly like switching away. With `keep_replies = yes`, a stopped reply is still written to the end, using the GPU, unless you send something else; any new message from that device cancels it at once, so it never makes you wait. A reply your app received in full is never replayed, so regenerating a complete answer still asks the model for a new one.
 
 ### Where are my backups?
 
