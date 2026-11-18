@@ -719,7 +719,7 @@ mod tests {
             corral_hosts_lines(HOSTS, Some("127.0.97.105 corral.ai")),
             ["127.0.97.105\tcorral.ai\t# Corral: 127.0.'a'.'i'"]
         );
-        assert!(corral_hosts_lines(HOSTS, None).is_empty());
+        assert_eq!(corral_hosts_lines(HOSTS, None), Vec::<String>::new());
     }
 
     #[test]

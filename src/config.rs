@@ -319,7 +319,7 @@ empty =
             Config::parse(SAMPLE).list("exclusive"),
             ["Gemma 4-26b-a4b-256k", "Gemma 4-26b-a4b-pantheon"]
         );
-        assert!(Config::parse("").list("exclusive").is_empty());
+        assert_eq!(Config::parse("").list("exclusive"), Vec::<String>::new());
     }
 
     #[test]
