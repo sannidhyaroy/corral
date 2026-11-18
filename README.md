@@ -210,6 +210,7 @@ The settings in `corral.conf`, one `key = value` per line:
 | `name_address` | `127.0.97.105` | The local address that name points to |
 | `name_listen` | `local` | Who reaches that name: `local` (only this machine), `armed` (other devices too, while Corral is on) or `all` (always) |
 | `thinking.<preset>` | from the model | How a preset thinks, for models whose template doesn't say: `switch`, `levels`, `always` or `none` (see [Thinking](#thinking)) |
+| `effort-levels.<preset>` | from llama.cpp | The effort levels the model was trained on, lowest first, e.g. `low, medium, high` (see [Thinking](#thinking)) |
 
 > [!IMPORTANT]
 > After changing ports, `listen`, `name`, `name_listen`, `models_max`, `router_options` or `helpers.ini`, run `corral install` again, so the systemd units match your settings.
@@ -255,13 +256,23 @@ Apps ask for thinking with the standard `reasoning_effort` (`none`, `minimal`, `
 | Thinking always | Thinking budget of 0 tokens | Unchanged |
 | No thinking | The field is dropped | The field is dropped |
 
-A model's own controls always win: a token budget only stands in for "off" when a model has no switch, never for a level. Requests that already set the model's own fields (`chat_template_kwargs`, `thinking_budget_tokens`), like the web UI's, pass through untouched, and only chat completions are rewritten. Each rewrite shows up in `corral logs`.
+A model's own controls always win: a token budget only stands in for "off" when a model has no switch, never for a level. Requests that already set the model's own fields (`chat_template_kwargs`, `thinking_budget_tokens`), like the web UI's, pass through untouched apart from [effort levels](#effort-levels) a preset lists, and only chat completions are rewritten. Each rewrite shows up in `corral logs`.
 
 `corral models` shows what Corral found for each preset. If a template hides its controls, tell Corral in `corral.conf`, using the preset's name from `models.ini`:
 
 ```ini
 thinking.my-model = levels
 ```
+
+### Effort levels
+
+llama.cpp finds a model's effort levels by trying each one in its template, and offers apps every level that doesn't fail. A template that accepts any text, like gpt-oss's, passes all six, so the web UI offers `max` to a model trained on three. List the real ones in `corral.conf`:
+
+```ini
+effort-levels.my-model = low, medium, high
+```
+
+Corral then shows apps only those (the `/props` the web UI reads), and moves any other effort to the nearest listed one: the highest level below it, or the lowest one if none is. That applies to every request for the preset, the web UI's included, while `none` and the rest of the request stay as sent. List the levels exactly as the template spells them, lowest first. `corral models` shows them next to the preset, and both it and the log warn when the model's template names none of them, which usually means a typo or a setting left over from a different model file.
 
 ---
 
