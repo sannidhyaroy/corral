@@ -34,6 +34,9 @@ enum Command {
         /// Let the machine sleep as usual this time, whatever `stay_awake` says
         #[arg(long)]
         no_awake: bool,
+        /// Keep the machine awake this time, on battery too, until the battery reaches this level (implies --awake)
+        #[arg(long, value_name = "PERCENT", conflicts_with = "no_awake")]
+        battery_floor: Option<u8>,
     },
     /// Disarm: close the gate and stop anything running
     Off,
@@ -124,9 +127,26 @@ fn main() -> ExitCode {
             without,
             awake,
             no_awake,
+            battery_floor,
         } => {
-            let choice = (awake || no_awake).then_some(awake);
-            on(&Config::load(), &with, &without, choice)
+            let config = Config::load();
+            let lowest = config.battery_floor_min();
+            match battery_floor {
+                Some(floor) if floor > 100 => {
+                    eprintln!("corral: --battery-floor is a percentage, 100 at most");
+                    return ExitCode::FAILURE;
+                }
+                Some(floor) if floor < lowest => {
+                    eprintln!(
+                        "corral: --battery-floor {floor} is below `battery_floor_min` ({lowest}%); letting the machine \
+                         sleep that low risks the battery running out while it sleeps"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                _ => {}
+            }
+            let choice = (awake || no_awake || battery_floor.is_some()).then_some(!no_awake);
+            on(&config, &with, &without, choice, battery_floor)
         }
         Command::Off => off(),
         Command::Status { json, watch } => status(json, watch),
@@ -194,7 +214,13 @@ fn install(dry_run: bool) -> ExitCode {
     }
 }
 
-fn on(config: &Config, with: &[String], without: &[String], awake_choice: Option<bool>) -> ExitCode {
+fn on(
+    config: &Config,
+    with: &[String],
+    without: &[String],
+    awake_choice: Option<bool>,
+    battery_floor: Option<u8>,
+) -> ExitCode {
     let (helpers, problems) = helpers::load();
     for problem in &problems {
         eprintln!("corral: helpers.ini {problem}");
@@ -228,8 +254,8 @@ fn on(config: &Config, with: &[String], without: &[String], awake_choice: Option
         .flat_map(Helper::units)
         .filter(is_installed)
         .collect();
-    // Arming states the whole setup: without --awake or --no-awake, `stay_awake` decides again
-    corral::awake::set_choice(awake_choice);
+    // Arming states the whole setup: without --awake, --no-awake or --battery-floor, the settings decide again
+    corral::awake::set_choice(awake_choice, battery_floor);
     if let Err(error) = systemd::start(&start) {
         eprintln!("corral: couldn't arm: {error}");
         return ExitCode::FAILURE;
@@ -294,7 +320,7 @@ fn off() -> ExitCode {
         eprintln!("corral: couldn't disarm: {error}");
         return ExitCode::FAILURE;
     }
-    corral::awake::set_choice(None);
+    corral::awake::set_choice(None, None);
     corral::awake::clear_state();
     println!("Corral disarmed. Nothing is listening and nothing will start.");
     ExitCode::SUCCESS

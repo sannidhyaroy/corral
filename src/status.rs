@@ -327,6 +327,7 @@ impl Status {
             "awake": self.awake.map(|shown| match shown {
                 awake::Shown::Awake => json!({"state": "awake"}),
                 awake::Shown::OnBattery { until } => json!({"state": "on_battery", "until": until}),
+                awake::Shown::UntilFloor { floor } => json!({"state": "on_battery", "floor": floor}),
                 awake::Shown::MaySleep => json!({"state": "may_sleep"}),
             }),
             "helpers": self.helpers.iter().map(|helper| json!({
@@ -393,7 +394,7 @@ impl Status {
     }
 }
 
-/// The stay-awake line: what the watcher is doing, with the minutes left on battery.
+/// The stay-awake line: what the watcher is doing, with the minutes left on battery, or the level it holds until.
 fn awake_label(shown: awake::Shown) -> String {
     match shown {
         awake::Shown::Awake => "keeping the machine awake (lid closed or idle)".to_owned(),
@@ -403,6 +404,9 @@ fn awake_label(shown: awake::Shown) -> String {
                 .map_or(0, |since| since.as_secs());
             let minutes = until.saturating_sub(now).div_ceil(60).max(1);
             format!("on battery: may sleep in {minutes} min unless power comes back")
+        }
+        awake::Shown::UntilFloor { floor } => {
+            format!("on battery: staying awake until {floor}% unless power comes back")
         }
         awake::Shown::MaySleep => "on battery: the machine may sleep".to_owned(),
     }
@@ -620,6 +624,9 @@ mod tests {
                 .contains("  Awake    on battery: the machine may sleep\n")
         );
         assert!(awake_label(awake::Shown::OnBattery { until: 0 }).contains("may sleep in 1 min"));
+        assert!(awake_label(awake::Shown::UntilFloor { floor: 40 }).contains("staying awake until 40%"));
+        status.awake = Some(awake::Shown::UntilFloor { floor: 40 });
+        assert_eq!(status.to_json()["awake"]["floor"], 40);
     }
 
     #[test]

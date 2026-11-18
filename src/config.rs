@@ -255,18 +255,33 @@ impl Config {
         self.flag("keep_replies", false)
     }
 
-    /// On battery, how long the machine stays awake before it may sleep (`battery_grace`, in minutes, default 5).
-    pub fn battery_grace(&self) -> Duration {
+    /// On battery, how long the machine stays awake before it may sleep (`battery_grace`, in minutes, default 5);
+    /// `none` for no time limit, so only `battery_floor` ends it.
+    pub fn battery_grace(&self) -> Option<Duration> {
+        if self.get("battery_grace") == Some("none") {
+            return None;
+        }
         let minutes = self.number("battery_grace").filter(|m| *m >= 0.0).unwrap_or(5.0);
-        Duration::from_secs_f64(minutes * 60.0)
+        Some(Duration::from_secs_f64(minutes * 60.0))
     }
 
-    /// The battery level, in percent, at or below which the machine may sleep at once (`battery_floor`, default 20).
+    /// The battery level, in percent, at or below which the machine may sleep at once (`battery_floor`, default 20),
+    /// never below `battery_floor_min`.
     pub fn battery_floor(&self) -> u8 {
         self.get("battery_floor")
             .and_then(|value| value.parse().ok())
             .filter(|&percent| percent <= 100)
             .unwrap_or(20)
+            .max(self.battery_floor_min())
+    }
+
+    /// The lowest battery floor allowed, from settings or `corral on --battery-floor` (`battery_floor_min`, in percent,
+    /// default 5): letting a machine sleep at a lower level risks its battery running out while it sleeps.
+    pub fn battery_floor_min(&self) -> u8 {
+        self.get("battery_floor_min")
+            .and_then(|value| value.parse().ok())
+            .filter(|&percent| percent <= 100)
+            .unwrap_or(5)
     }
 
     fn port(&self, key: &str, default: u16) -> u16 {
@@ -389,13 +404,26 @@ empty =
     #[test]
     fn battery_settings_default_unless_valid() {
         let defaults = Config::parse("");
-        assert_eq!(defaults.battery_grace(), Duration::from_secs(300));
+        assert_eq!(defaults.battery_grace(), Some(Duration::from_secs(300)));
         assert_eq!(defaults.battery_floor(), 20);
-        let set = Config::parse("battery_grace = 0.5\nbattery_floor = 35");
-        assert_eq!(set.battery_grace(), Duration::from_secs(30));
+        assert_eq!(defaults.battery_floor_min(), 5);
+        let set = Config::parse("battery_grace = 0.5\nbattery_floor = 35\nbattery_floor_min = 10");
+        assert_eq!(set.battery_grace(), Some(Duration::from_secs(30)));
         assert_eq!(set.battery_floor(), 35);
-        let invalid = Config::parse("battery_grace = -1\nbattery_floor = 150");
-        assert_eq!(invalid.battery_grace(), Duration::from_secs(300));
+        assert_eq!(set.battery_floor_min(), 10);
+        let invalid = Config::parse("battery_grace = -1\nbattery_floor = 150\nbattery_floor_min = 101");
+        assert_eq!(invalid.battery_grace(), Some(Duration::from_secs(300)));
         assert_eq!(invalid.battery_floor(), 20);
+        assert_eq!(invalid.battery_floor_min(), 5);
+    }
+
+    #[test]
+    fn no_time_limit_on_battery_and_the_floor_minimum() {
+        assert_eq!(Config::parse("battery_grace = none").battery_grace(), None);
+        // A floor below the minimum is raised to it
+        assert_eq!(
+            Config::parse("battery_floor = 10\nbattery_floor_min = 20").battery_floor(),
+            20
+        );
     }
 }

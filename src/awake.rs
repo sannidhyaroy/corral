@@ -5,12 +5,15 @@
 //! - **On battery:** one notification, then the inhibitor is released after `battery_grace`, or at once at
 //!   `battery_floor` percent or less, so the machine follows its normal rules again (and sleeps if the lid is
 //!   closed). The model stays in memory while it sleeps. Power coming back takes the inhibitor again.
+//!   `battery_grace = none` drops the time limit, and `corral on --battery-floor <percent>` sets a floor with no time
+//!   limit for one arming; no floor goes below `battery_floor_min`.
 //!
 //! The inhibitor is a `systemd-inhibit` child process. Stopping Corral, or this process ending for any reason, stops
 //! the unit, and systemd ends the child with it, so the inhibitor never outlives Corral.
 //!
-//! `corral on --awake` or `--no-awake` overrides `stay_awake` for one arming; the choice and what the watcher is
-//! doing live in `$XDG_RUNTIME_DIR/corral/`, so `corral status` can show it and nothing survives a reboot.
+//! `corral on --awake` or `--no-awake` overrides `stay_awake` for one arming; the choice, the arming's floor and what
+//! the watcher is doing live in `$XDG_RUNTIME_DIR/corral/`, so `corral status` can show it and nothing survives a
+//! reboot.
 
 use std::env;
 use std::fs;
@@ -26,6 +29,8 @@ const CHECK_EVERY: Duration = Duration::from_secs(10);
 const POWER_SUPPLIES: &str = "/sys/class/power_supply";
 /// This arming's choice, from `corral on --awake` (`yes`) or `--no-awake` (`no`).
 const CHOICE_FILE: &str = "awake-choice";
+/// This arming's battery floor, from `corral on --battery-floor`.
+const FLOOR_FILE: &str = "awake-floor";
 /// What the watcher is doing, for `corral status`.
 const STATE_FILE: &str = "awake-state";
 
@@ -36,8 +41,37 @@ pub enum Shown {
     Awake,
     /// On battery, holding until this time (seconds since the Unix epoch).
     OnBattery { until: u64 },
+    /// On battery with no time limit, holding until the battery reaches this level (percent).
+    UntilFloor { floor: u8 },
     /// Not holding it: on battery past the grace period or at the floor.
     MaySleep,
+}
+
+/// When the machine may sleep on battery: after `grace` (none: no time limit), or at `floor` percent or less.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub grace: Option<Duration>,
+    pub floor: u8,
+}
+
+impl Limits {
+    /// This arming's floor (`corral on --battery-floor`), with no time limit, if it has one; otherwise
+    /// `battery_grace` and `battery_floor`. Never below `battery_floor_min`.
+    pub fn now(config: &Config) -> Self {
+        let arming = runtime_dir()
+            .and_then(|dir| fs::read_to_string(dir.join(FLOOR_FILE)).ok())
+            .and_then(|text| text.trim().parse::<u8>().ok());
+        match arming {
+            Some(floor) => Self {
+                grace: None,
+                floor: floor.max(config.battery_floor_min()),
+            },
+            None => Self {
+                grace: config.battery_grace(),
+                floor: config.battery_floor(),
+            },
+        }
+    }
 }
 
 /// Corral's folder in the user's runtime directory (in memory, cleared at logout and reboot).
@@ -45,18 +79,26 @@ fn runtime_dir() -> Option<PathBuf> {
     env::var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join("corral"))
 }
 
-/// Sets this arming's choice: `Some(true)` stays awake, `Some(false)` doesn't, `None` follows `stay_awake`.
-pub fn set_choice(choice: Option<bool>) {
+/// Sets this arming's choice: `Some(true)` stays awake, `Some(false)` doesn't, `None` follows `stay_awake`; and its
+/// battery floor, with no time limit (`None`: the settings' limits).
+pub fn set_choice(choice: Option<bool>, floor: Option<u8>) {
     let Some(dir) = runtime_dir() else { return };
-    let path = dir.join(CHOICE_FILE);
-    match choice {
-        Some(awake) => {
-            let _ = fs::create_dir_all(&dir).and_then(|()| fs::write(path, if awake { "yes\n" } else { "no\n" }));
+    let write = |name: &str, text: Option<String>| {
+        let path = dir.join(name);
+        match text {
+            Some(text) => {
+                let _ = fs::create_dir_all(&dir).and_then(|()| fs::write(path, text));
+            }
+            None => {
+                let _ = fs::remove_file(path);
+            }
         }
-        None => {
-            let _ = fs::remove_file(path);
-        }
-    }
+    };
+    write(
+        CHOICE_FILE,
+        choice.map(|awake| if awake { "yes\n" } else { "no\n" }.to_owned()),
+    );
+    write(FLOOR_FILE, floor.map(|floor| format!("{floor}\n")));
 }
 
 /// Whether Corral should keep the machine awake while armed: this arming's choice, or else `stay_awake`.
@@ -74,6 +116,7 @@ fn write_state(shown: Shown) {
     let text = match shown {
         Shown::Awake => "awake\n".to_owned(),
         Shown::OnBattery { until } => format!("battery {until}\n"),
+        Shown::UntilFloor { floor } => format!("floor {floor}\n"),
         Shown::MaySleep => "sleep\n".to_owned(),
     };
     let _ = fs::create_dir_all(&dir).and_then(|()| fs::write(dir.join(STATE_FILE), text));
@@ -97,6 +140,7 @@ fn parse_state(text: &str) -> Option<Shown> {
     match (words.next()?, words.next()) {
         ("awake", None) => Some(Shown::Awake),
         ("battery", Some(until)) => until.parse().ok().map(|until| Shown::OnBattery { until }),
+        ("floor", Some(floor)) => floor.parse().ok().map(|floor| Shown::UntilFloor { floor }),
         ("sleep", None) => Some(Shown::MaySleep),
         _ => None,
     }
@@ -120,17 +164,18 @@ pub struct Power {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Hold,
-    /// On battery, holding until the grace period ends.
+    /// On battery, holding until the grace period ends or the battery reaches the floor.
     HoldOnBattery,
     Release,
 }
 
-/// Whether to keep the machine awake, given the power, how long it has been on battery, and the settings.
-pub fn decide(power: Power, on_battery_for: Duration, grace: Duration, floor: u8) -> Decision {
+/// Whether to keep the machine awake, given the power, how long it has been on battery, and the limits.
+pub fn decide(power: Power, on_battery_for: Duration, limits: Limits) -> Decision {
+    let grace_over = limits.grace.is_some_and(|grace| on_battery_for >= grace);
     match power.battery {
         _ if power.external => Decision::Hold,
         None => Decision::Hold,
-        Some(level) if level <= floor || on_battery_for >= grace => Decision::Release,
+        Some(level) if level <= limits.floor || grace_over => Decision::Release,
         Some(_) => Decision::HoldOnBattery,
     }
 }
@@ -223,7 +268,8 @@ pub fn run() -> ExitCode {
         } else {
             battery_since.get_or_insert_with(Instant::now).elapsed()
         };
-        let decision = decide(power, on_battery_for, config.battery_grace(), config.battery_floor());
+        let limits = Limits::now(&config);
+        let decision = decide(power, on_battery_for, limits);
 
         match decision {
             Decision::Hold | Decision::HoldOnBattery => {
@@ -241,8 +287,11 @@ pub fn run() -> ExitCode {
         if last != Some(decision) {
             write_state(match decision {
                 Decision::Hold => Shown::Awake,
-                Decision::HoldOnBattery => Shown::OnBattery {
-                    until: unix_now() + config.battery_grace().saturating_sub(on_battery_for).as_secs(),
+                Decision::HoldOnBattery => match limits.grace {
+                    Some(grace) => Shown::OnBattery {
+                        until: unix_now() + grace.saturating_sub(on_battery_for).as_secs(),
+                    },
+                    None => Shown::UntilFloor { floor: limits.floor },
                 },
                 Decision::Release => Shown::MaySleep,
             });
@@ -250,12 +299,24 @@ pub fn run() -> ExitCode {
             match (last, decision) {
                 (None, Decision::Hold) => println!("staying awake while Corral is on"),
                 (_, Decision::HoldOnBattery) => {
-                    let left = config.battery_grace().saturating_sub(on_battery_for);
-                    println!("on battery{level}: staying awake for {} more", minutes(left));
-                    notify::send(
-                        "Corral is on battery",
-                        &format!("The machine may sleep in {} unless power comes back.", minutes(left)),
-                    );
+                    let (logged, told) = match limits.grace {
+                        Some(grace) => {
+                            let left = minutes(grace.saturating_sub(on_battery_for));
+                            (
+                                format!("staying awake for {left} more, or until {}%", limits.floor),
+                                format!("The machine may sleep in {left} unless power comes back."),
+                            )
+                        }
+                        None => (
+                            format!("staying awake until {}%", limits.floor),
+                            format!(
+                                "The machine stays awake until the battery reaches {}%, unless power comes back.",
+                                limits.floor
+                            ),
+                        ),
+                    };
+                    println!("on battery{level}: {logged}");
+                    notify::send("Corral is on battery", &told);
                 }
                 (_, Decision::Release) => {
                     println!("on battery{level}: no longer keeping the machine awake");
@@ -283,6 +344,10 @@ mod tests {
 
     const GRACE: Duration = Duration::from_secs(300);
     const FLOOR: u8 = 20;
+    const LIMITS: Limits = Limits {
+        grace: Some(GRACE),
+        floor: FLOOR,
+    };
 
     fn power(external: bool, battery: Option<u8>) -> Power {
         Power { external, battery }
@@ -291,31 +356,31 @@ mod tests {
     #[test]
     fn external_power_or_no_battery_keeps_it_awake() {
         let long = Duration::from_secs(3600);
-        assert_eq!(decide(power(true, Some(5)), long, GRACE, FLOOR), Decision::Hold);
-        assert_eq!(decide(power(false, None), long, GRACE, FLOOR), Decision::Hold);
+        assert_eq!(decide(power(true, Some(5)), long, LIMITS), Decision::Hold);
+        assert_eq!(decide(power(false, None), long, LIMITS), Decision::Hold);
     }
 
     #[test]
     fn on_battery_it_stays_awake_for_the_grace_period() {
         assert_eq!(
-            decide(power(false, Some(80)), Duration::ZERO, GRACE, FLOOR),
+            decide(power(false, Some(80)), Duration::ZERO, LIMITS),
             Decision::HoldOnBattery
         );
         assert_eq!(
-            decide(power(false, Some(80)), Duration::from_secs(299), GRACE, FLOOR),
+            decide(power(false, Some(80)), Duration::from_secs(299), LIMITS),
             Decision::HoldOnBattery
         );
-        assert_eq!(decide(power(false, Some(80)), GRACE, GRACE, FLOOR), Decision::Release);
+        assert_eq!(decide(power(false, Some(80)), GRACE, LIMITS), Decision::Release);
     }
 
     #[test]
     fn at_the_floor_it_may_sleep_at_once() {
         assert_eq!(
-            decide(power(false, Some(20)), Duration::ZERO, GRACE, FLOOR),
+            decide(power(false, Some(20)), Duration::ZERO, LIMITS),
             Decision::Release
         );
         assert_eq!(
-            decide(power(false, Some(21)), Duration::ZERO, GRACE, FLOOR),
+            decide(power(false, Some(21)), Duration::ZERO, LIMITS),
             Decision::HoldOnBattery
         );
     }
@@ -327,9 +392,22 @@ mod tests {
             parse_state("battery 1800000000\n"),
             Some(Shown::OnBattery { until: 1_800_000_000 })
         );
+        assert_eq!(parse_state("floor 40\n"), Some(Shown::UntilFloor { floor: 40 }));
         assert_eq!(parse_state("sleep"), Some(Shown::MaySleep));
         assert_eq!(parse_state("battery soon"), None);
         assert_eq!(parse_state(""), None);
+    }
+
+    #[test]
+    fn without_a_time_limit_only_the_floor_ends_it() {
+        let until_floor = Limits { grace: None, floor: 40 };
+        let a_day = Duration::from_hours(24);
+        assert_eq!(
+            decide(power(false, Some(41)), a_day, until_floor),
+            Decision::HoldOnBattery
+        );
+        assert_eq!(decide(power(false, Some(40)), a_day, until_floor), Decision::Release);
+        assert_eq!(decide(power(true, Some(10)), a_day, until_floor), Decision::Hold);
     }
 
     #[test]
