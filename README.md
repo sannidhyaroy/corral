@@ -160,6 +160,7 @@ Every request passes one gate, `corral web`, which decides who may do what befor
 | `corral on` | Arm: open the gate. Servers start on their first request and stop after idle |
 | `corral on --with <helpers>`, `--without <helpers>` | Arm with or without some helpers this time (comma-separated) |
 | `corral on --awake`, `--no-awake` | Keep the machine awake this time (lid closed or idle), or let it sleep as usual, whatever `stay_awake` says |
+| `corral on --battery-floor 40` | Keep it awake this time, on battery too, until the battery reaches 40% (no time limit) |
 | `corral off` | Disarm: close the gate and stop everything, waiting until it has really stopped |
 | `corral status`, `corral st`, or just `corral` | Armed or not, what is loaded, helpers, GPU memory, RAM, temperatures and power |
 | `corral status --json` | The same, for scripts and status bars |
@@ -203,8 +204,9 @@ The settings in `corral.conf`, one `key = value` per line:
 | `exclusive` | | Presets that need the whole GPU; helpers step aside while one loads |
 | `gpu_warn`, `gpu_unload` | 90%, 95% | The guard's GPU memory limits in GiB |
 | `stay_awake` | `no` | `yes` keeps the machine awake while Corral is on: closing the lid or sitting idle doesn't suspend it (see [Can I close the lid?](#can-i-close-the-lid)) |
-| `battery_grace` | `5` | On battery, minutes the machine stays awake before it may sleep |
+| `battery_grace` | `5` | On battery, minutes the machine stays awake before it may sleep; `none` for no time limit, so only `battery_floor` ends it |
 | `battery_floor` | `20` | On battery, the level in percent at or below which it may sleep at once |
+| `battery_floor_min` | `5` | The lowest battery floor allowed, from `battery_floor` or `--battery-floor` |
 | `keep_replies` | `no` | `yes` lets a chat reply finish when the app goes away and hands it back on a retry (see [My phone's chat app loses the reply](#my-phones-chat-app-loses-the-reply-when-i-switch-apps)) |
 | `name` | | Your own HTTPS name for the web UI |
 | `name_address` | `127.0.97.105` | The local address that name points to |
@@ -315,7 +317,9 @@ Yes, with `stay_awake = yes`, or for one evening with `corral on --awake`. While
 
 On battery you get a notification, and after `battery_grace` minutes, or at once at `battery_floor` percent or less, the machine follows its usual rules again and sleeps if the lid is closed. The model stays in memory while it sleeps, and plugging in keeps it awake again. Most machines don't wake by themselves when power comes back, though: open the lid or press a key.
 
-`corral status` shows an **Awake** line whenever Corral is keeping the machine awake, with the minutes left on battery.
+To keep going on battery for longer, `battery_grace = none` drops the time limit, so only `battery_floor` ends it, and `corral on --battery-floor 40` does the same for one evening with its own level. No floor goes below `battery_floor_min`: a lower one in `corral.conf` is raised to it, and `--battery-floor` refuses it, since a machine sent to sleep with almost no charge can run out while it sleeps.
+
+`corral status` shows an **Awake** line whenever Corral is keeping the machine awake, with the minutes left on battery, or the level it stays awake until.
 
 Keep a closed laptop on a hard surface, not in a bag, so its vents can breathe.
 
