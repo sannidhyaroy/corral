@@ -318,10 +318,16 @@ fn models() -> ExitCode {
         .max()
         .unwrap_or(0);
     for preset in &presets {
-        let thinking = preset.abilities(&config).map_or_else(
+        let mut thinking = preset.abilities(&config).map_or_else(
             |error| format!("? ({error})"),
             |abilities| abilities.describe().to_owned(),
         );
+        if let Some(levels) = preset.effort_levels(&config) {
+            thinking = format!("{thinking}: {}", levels.join(", "));
+            if preset.template_names_none_of(&levels) {
+                thinking.push_str(" (none of them appear in the model's template: check `effort-levels`)");
+            }
+        }
         let alias = preset.alias.as_deref().unwrap_or("");
         let pad = |text: &str, columns: usize| format!("{text}{}", " ".repeat(columns - text.chars().count()));
         println!("  {}  {}  {thinking}", pad(&preset.id, width), pad(alias, alias_width));

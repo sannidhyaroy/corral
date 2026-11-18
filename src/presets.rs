@@ -1,13 +1,14 @@
 //! The router's presets from `models.ini`: each one's name, friendly alias and model file, and from the file's chat
 //! template its thinking abilities. A setting `thinking.<preset> = switch | levels | always | none` in `corral.conf`
-//! overrides what the template says, for templates that hide their controls.
+//! overrides what the template says, for templates that hide their controls, and `effort-levels.<preset>` lists the
+//! effort levels a model was trained on, for templates that accept any.
 
 use std::fs;
 use std::path::PathBuf;
 
 use crate::config::{self, Config, config_dir};
 use crate::gguf;
-use crate::thinking::Abilities;
+use crate::thinking::{self, Abilities};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Preset {
@@ -34,6 +35,31 @@ impl Preset {
             Ok(None) => Ok(Abilities::default()),
             Err(error) => Err(format!("couldn't read {}: {error}", model.display())),
         }
+    }
+
+    /// The effort levels the model was trained on, from `effort-levels.<preset>`; `None` without the setting, when
+    /// apps see what llama.cpp reports. Needed for templates that accept any level, which llama.cpp then lists all of.
+    pub fn effort_levels(&self, config: &Config) -> Option<Vec<String>> {
+        let levels = thinking::parse_levels(config.get(&format!("effort-levels.{}", self.id))?);
+        (!levels.is_empty()).then_some(levels)
+    }
+
+    /// Whether the model's chat template names none of these levels (quoted, as templates compare or default them):
+    /// likely a typo, or a setting left from an earlier model file. Templates that accept any level often name only
+    /// their default (gpt-oss: "medium"), so one match is enough. `false` when the template can't be read.
+    pub fn template_names_none_of(&self, levels: &[String]) -> bool {
+        let Some(template) = self
+            .model
+            .as_deref()
+            .and_then(|model| gguf::chat_template(model).ok().flatten())
+        else {
+            return false;
+        };
+        !levels.iter().any(|level| {
+            ["'", "\""]
+                .iter()
+                .any(|quote| template.contains(&format!("{quote}{level}{quote}")))
+        })
     }
 }
 

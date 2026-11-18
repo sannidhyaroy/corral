@@ -29,7 +29,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{ACCEPT, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HOST, LOCATION};
+use hyper::header::{
+    ACCEPT, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HOST, LOCATION, TRANSFER_ENCODING,
+};
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -551,6 +553,104 @@ fn abilities_of(model: &str) -> Option<Abilities> {
     Some(abilities)
 }
 
+/// Presets whose `effort-levels` were already checked against their template, with the setting checked.
+static LEVELS_CHECKED: Mutex<Option<HashMap<String, Vec<String>>>> = Mutex::new(None);
+
+/// The effort levels set for the preset an app asked for (`effort-levels.<preset>`), if any. The first time a
+/// setting is used, it's checked against the model's template, and the log says so if the template names none of them.
+fn levels_of(model: &str) -> Option<Vec<String>> {
+    let config = Config::load();
+    let preset = presets::load().into_iter().find(|preset| preset.is(model))?;
+    let levels = preset.effort_levels(&config)?;
+    let mut checked = LEVELS_CHECKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let checked = checked.get_or_insert_with(HashMap::new);
+    if checked.get(&preset.id) != Some(&levels) {
+        if preset.template_names_none_of(&levels) {
+            eprintln!(
+                "thinking: {}: none of `effort-levels` ({}) appear in the model's template; check the setting",
+                preset.id,
+                levels.join(", ")
+            );
+        }
+        checked.insert(preset.id.clone(), levels.clone());
+    }
+    Some(levels)
+}
+
+/// The model a `/props?model=…` request asks about, if any.
+fn props_model(req: &Request<Incoming>) -> Option<String> {
+    if req.method() != hyper::Method::GET || req.uri().path() != "/props" {
+        return None;
+    }
+    req.uri()
+        .query()?
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("model="))
+        .map(url_decode)
+}
+
+/// Percent-decoding for a query value (`+` is a space).
+fn url_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => match std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            {
+                Some(byte) => {
+                    out.push(byte);
+                    i += 2;
+                }
+                None => out.push(b'%'),
+            },
+            byte => out.push(byte),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A model's `/props` with `chat_template_caps.reasoning_effort_levels` replaced by the preset's `effort-levels`, so
+/// apps like the web UI only offer the levels the model was trained on. `None` leaves the response as it is.
+fn props_with_levels(body: &[u8], levels: &[String]) -> Option<Vec<u8>> {
+    let mut props: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let caps = props.get_mut("chat_template_caps")?.as_object_mut()?;
+    caps.insert("reasoning_effort_levels".to_owned(), serde_json::json!(levels));
+    serde_json::to_vec(&props).ok()
+}
+
+/// The router's answer, and for `/props?model=…` (`props_for`) with the levels the preset sets, if it sets any.
+/// Plain JSON is expected; anything else, and every other answer, passes through as it came, streaming included.
+async fn props_reply(response: Response<Incoming>, props_for: Option<String>) -> Result<Response<Body>, hyper::Error> {
+    let Some(model) = props_for.filter(|_| response.status().is_success()) else {
+        return Ok(response.map(BodyExt::boxed));
+    };
+    let levels = tokio::task::spawn_blocking(move || levels_of(&model))
+        .await
+        .ok()
+        .flatten();
+    let Some(levels) = levels.filter(|_| response.headers().get(CONTENT_ENCODING).is_none()) else {
+        return Ok(response.map(BodyExt::boxed));
+    };
+    let (mut parts, body) = response.into_parts();
+    let bytes = body.collect().await?.to_bytes();
+    // The router streams /props in chunks; collected, it goes out whole, with its own length
+    parts.headers.remove(TRANSFER_ENCODING);
+    let body = match props_with_levels(&bytes, &levels) {
+        Some(rewritten) => {
+            parts.headers.remove(ETAG);
+            Bytes::from(rewritten)
+        }
+        None => bytes,
+    };
+    parts.headers.insert(CONTENT_LENGTH, body.len().into());
+    Ok(Response::from_parts(parts, full(body)))
+}
+
 /// Chat requests with the standard `reasoning_effort` are rewritten into what the requested model understands; every
 /// other request passes through untouched, streaming included. For chat requests, also returns the body as sent on.
 async fn translate_thinking(req: Request<Incoming>) -> Result<(Request<Body>, Option<Bytes>), hyper::Error> {
@@ -563,16 +663,18 @@ async fn translate_thinking(req: Request<Incoming>) -> Result<(Request<Body>, Op
     let bytes = body.collect().await?.to_bytes();
     let mut rewritten = None;
     if let Ok(mut request) = serde_json::from_slice::<serde_json::Value>(&bytes)
-        && request.get("reasoning_effort").is_some()
+        && (request.get("reasoning_effort").is_some()
+            || request["chat_template_kwargs"]["reasoning_effort"].is_string())
         && let Some(model) = request.get("model").and_then(|model| model.as_str()).map(str::to_owned)
     {
         let lookup = model.clone();
         // Reading models.ini and a model file's header is file work, kept off the request thread
-        let abilities = tokio::task::spawn_blocking(move || abilities_of(&lookup))
+        let (abilities, levels) = tokio::task::spawn_blocking(move || (abilities_of(&lookup), levels_of(&lookup)))
             .await
-            .ok()
-            .flatten();
-        if let Some(done) = abilities.and_then(|abilities| thinking::translate(&mut request, abilities)) {
+            .unwrap_or_default();
+        if let Some(done) =
+            abilities.and_then(|abilities| thinking::translate(&mut request, abilities, levels.as_deref()))
+        {
             println!("thinking: {model}: {done}");
             rewritten = serde_json::to_vec(&request).ok();
         }
@@ -641,6 +743,7 @@ async fn forward(mut req: Request<Incoming>, peer: IpAddr) -> Result<Response<Bo
     if let Some(path) = req.uri().path_and_query().cloned() {
         *req.uri_mut() = path.as_str().parse().expect("a path is a valid URI");
     }
+    let props_for = props_model(&req);
     let (req, chat_body) = translate_thinking(req).await?;
     let kept = chat_body
         .filter(|_| KEEP_REPLIES.get() == Some(&true))
@@ -673,6 +776,7 @@ async fn forward(mut req: Request<Incoming>, peer: IpAddr) -> Result<Response<Bo
             ROUTER_USED.store(now(), Ordering::SeqCst);
         }));
     }
+    let response = props_reply(response, props_for).await?;
 
     // Only the page and the manifest carry the app's name; everything else streams through untouched
     let content_type = response
@@ -772,5 +876,25 @@ mod tests {
             }
         }
         assert!(fixed_file("/index.html", true).is_none());
+    }
+
+    #[test]
+    fn query_values_are_decoded() {
+        assert_eq!(url_decode("gpt-oss%20%C2%B7%20Spur"), "gpt-oss · Spur");
+        assert_eq!(url_decode("a+b%2"), "a b%2");
+    }
+
+    #[test]
+    fn props_list_the_presets_levels() {
+        let levels = ["low".to_owned(), "medium".to_owned(), "high".to_owned()];
+        let props = br#"{"chat_template_caps":{"reasoning_effort_levels":["minimal","low","medium","high","xhigh","max"]},"x":1}"#;
+        let rewritten: serde_json::Value = serde_json::from_slice(&props_with_levels(props, &levels).unwrap()).unwrap();
+        assert_eq!(
+            rewritten["chat_template_caps"]["reasoning_effort_levels"],
+            serde_json::json!(["low", "medium", "high"])
+        );
+        assert_eq!(rewritten["x"], 1);
+        assert!(props_with_levels(b"{}", &levels).is_none());
+        assert!(props_with_levels(b"not json", &levels).is_none());
     }
 }

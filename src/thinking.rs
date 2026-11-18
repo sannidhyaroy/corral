@@ -71,23 +71,88 @@ fn level(effort: &str) -> Option<&'static str> {
     }
 }
 
+/// The standard efforts, lowest to highest.
+const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The levels a setting lists (`low, medium, high`), lowercased, in its order.
+pub fn parse_levels(setting: &str) -> Vec<String> {
+    setting
+        .split(',')
+        .map(|level| level.trim().to_ascii_lowercase())
+        .filter(|level| !level.is_empty())
+        .collect()
+}
+
+/// The listed level that stands in for a standard effort: the effort itself if listed, otherwise the highest listed
+/// level below it, otherwise the lowest listed one. `None` for an effort that isn't standard, or an empty list.
+fn nearest<'a>(effort: &str, levels: &'a [String]) -> Option<&'a str> {
+    if let Some(level) = levels.iter().find(|level| *level == effort) {
+        return Some(level);
+    }
+    let rank = |name: &str| EFFORTS.iter().position(|effort| *effort == name);
+    let wanted = rank(effort)?;
+    let ranked = || levels.iter().filter_map(|level| Some((rank(level)?, level.as_str())));
+    ranked()
+        .filter(|(rank, _)| *rank <= wanted)
+        .max_by_key(|(rank, _)| *rank)
+        .or_else(|| ranked().min_by_key(|(rank, _)| *rank))
+        .map(|(_, level)| level)
+}
+
+/// Keeps a request's effort fields within the levels a preset lists (`effort-levels.<preset>`), for requests that set
+/// the model's own fields and so are otherwise left alone. `none` passes, as does an effort that isn't standard.
+fn clamp(body: &mut Map<String, Value>, levels: &[String]) -> Option<String> {
+    let mut done = Vec::new();
+    let mut fix = |field: &mut Value, name: &str| {
+        let Some(effort) = field.as_str().map(str::to_ascii_lowercase) else {
+            return;
+        };
+        if effort == "none" {
+            return;
+        }
+        if let Some(level) = nearest(&effort, levels)
+            && level != effort
+        {
+            done.push(format!("{name} {effort} → {level}"));
+            *field = json!(level);
+        }
+    };
+    if let Some(field) = body.get_mut("reasoning_effort") {
+        fix(field, "reasoning_effort");
+    }
+    if let Some(field) = body
+        .get_mut("chat_template_kwargs")
+        .and_then(|kwargs| kwargs.get_mut("reasoning_effort"))
+    {
+        fix(field, "chat_template_kwargs.reasoning_effort");
+    }
+    (!done.is_empty()).then(|| format!("{}, the preset's levels", done.join(", ")))
+}
+
 /// Rewrites a chat request's standard `reasoning_effort` into what a model with these abilities understands.
 /// Requests that already set the model's own fields (`chat_template_kwargs.enable_thinking` or
 /// `.reasoning_effort`, or `thinking_budget_tokens`) are left alone, so a client that knows the model, like the web
-/// UI, keeps full control. Returns what was done, for the log, or `None` if nothing was.
-pub fn translate(request: &mut Value, abilities: Abilities) -> Option<String> {
+/// UI, keeps full control; only an effort outside the preset's `levels` (its `effort-levels.<preset>` setting) moves
+/// to the nearest listed one. Returns what was done, for the log, or `None` if nothing was.
+pub fn translate(request: &mut Value, abilities: Abilities, levels: Option<&[String]>) -> Option<String> {
     let body = request.as_object_mut()?;
-    let effort = body.get("reasoning_effort")?.as_str()?.to_ascii_lowercase();
     let own = |key: &str| {
         body.get("chat_template_kwargs")
             .and_then(|kwargs| kwargs.get(key))
             .is_some()
     };
     if own("enable_thinking") || own("reasoning_effort") || body.contains_key("thinking_budget_tokens") {
-        return None;
+        return levels
+            .filter(|_| abilities.levels)
+            .and_then(|levels| clamp(body, levels));
     }
+    let effort = body.get("reasoning_effort")?.as_str()?.to_ascii_lowercase();
     let off = effort == "none";
-    if !off && level(&effort).is_none() {
+    let level = match levels {
+        Some(levels) => nearest(&effort, levels),
+        None => level(&effort),
+    };
+    if !off && level.is_none() {
         return None;
     }
     body.remove("reasoning_effort");
@@ -105,14 +170,14 @@ pub fn translate(request: &mut Value, abilities: Abilities) -> Option<String> {
     } else if abilities.switch {
         kwargs("enable_thinking", json!(!off));
         if !off && abilities.levels {
-            kwargs("reasoning_effort", json!(level(&effort)));
+            kwargs("reasoning_effort", json!(level));
         }
         format!("{effort}: thinking switched {}", if off { "off" } else { "on" })
     } else if off {
         body.insert("thinking_budget_tokens".to_owned(), json!(0));
         format!("{effort}: thinking capped at 0 tokens (the model has no off switch)")
     } else if abilities.levels {
-        let level = level(&effort).expect("checked above");
+        let level = level.expect("checked above");
         kwargs("reasoning_effort", json!(level));
         format!("{effort}: the model's {level} level")
     } else {
@@ -152,7 +217,7 @@ mod tests {
 
     fn translated(effort: &str, abilities: Abilities) -> Value {
         let mut request = request(effort);
-        translate(&mut request, abilities);
+        translate(&mut request, abilities, None);
         request
     }
 
@@ -223,7 +288,7 @@ mod tests {
             json!({"reasoning_effort": "unheard-of"}),
         ] {
             let before = request.clone();
-            assert_eq!(translate(&mut request, SWITCH), None);
+            assert_eq!(translate(&mut request, SWITCH, None), None);
             assert_eq!(request, before);
         }
     }
@@ -231,10 +296,75 @@ mod tests {
     #[test]
     fn existing_template_arguments_are_kept() {
         let mut request = json!({"reasoning_effort": "high", "chat_template_kwargs": {"keep": 1}});
-        translate(&mut request, SWITCH);
+        translate(&mut request, SWITCH, None);
         assert_eq!(
             request["chat_template_kwargs"],
             json!({"keep": 1, "enable_thinking": true})
         );
+    }
+
+    fn listed(setting: &str) -> Vec<String> {
+        parse_levels(setting)
+    }
+
+    #[test]
+    fn levels_from_a_setting() {
+        assert_eq!(listed(" Low, medium ,HIGH,"), ["low", "medium", "high"]);
+        assert_eq!(listed(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_nearest_listed_level_stands_in() {
+        let three = listed("low, medium, high");
+        let qwen = listed("low, medium, xhigh");
+        assert_eq!(nearest("medium", &three), Some("medium"));
+        assert_eq!(nearest("max", &three), Some("high"));
+        assert_eq!(nearest("xhigh", &three), Some("high"));
+        assert_eq!(nearest("minimal", &three), Some("low"));
+        assert_eq!(nearest("max", &qwen), Some("xhigh"));
+        assert_eq!(nearest("high", &qwen), Some("medium"));
+        assert_eq!(nearest("unheard-of", &three), None);
+        assert_eq!(nearest("low", &[]), None);
+    }
+
+    #[test]
+    fn listed_levels_replace_the_default_mapping() {
+        let qwen = listed("low, medium, xhigh");
+        let mut request = request("max");
+        translate(&mut request, LEVELS, Some(&qwen));
+        assert_eq!(request["chat_template_kwargs"]["reasoning_effort"], "xhigh");
+    }
+
+    #[test]
+    fn listed_levels_clamp_requests_that_set_their_own_fields() {
+        let three = listed("low, medium, high");
+        let mut request = json!({"reasoning_effort": "max", "chat_template_kwargs": {"enable_thinking": true}});
+        assert!(translate(&mut request, LEVELS, Some(&three)).is_some());
+        assert_eq!(request["reasoning_effort"], "high");
+        assert_eq!(request["chat_template_kwargs"]["enable_thinking"], true);
+
+        let mut request = json!({"chat_template_kwargs": {"reasoning_effort": "minimal"}});
+        translate(&mut request, LEVELS, Some(&three));
+        assert_eq!(request["chat_template_kwargs"]["reasoning_effort"], "low");
+
+        // Listed, off, or the model has no levels: untouched
+        for (mut request, abilities) in [
+            (
+                json!({"reasoning_effort": "medium", "thinking_budget_tokens": 512}),
+                LEVELS,
+            ),
+            (
+                json!({"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": false}}),
+                LEVELS,
+            ),
+            (
+                json!({"reasoning_effort": "max", "chat_template_kwargs": {"enable_thinking": true}}),
+                SWITCH,
+            ),
+        ] {
+            let before = request.clone();
+            assert_eq!(translate(&mut request, abilities, Some(&three)), None);
+            assert_eq!(request, before);
+        }
     }
 }
